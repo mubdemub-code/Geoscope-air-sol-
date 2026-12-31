@@ -1,17 +1,16 @@
 /**
- * geoscope_baker — Baker d'irradiance indirecte diffuse pour GeoScope (Three.js r188)
+ * geoscope_baker — Baker d'irradiance indirecte diffuse "Afterlight" pour GeoScope (Three.js r188)
  *
  * Responsabilités d'éclairage :
- * - Ce programme précalcule UNIQUEMENT l'irradiance indirecte diffuse (ciel + rebonds colorés).
+ * - Précalcule UNIQUEMENT l'irradiance indirecte diffuse (ciel gradué + rebonds solaires/latérite).
  * - Le soleil direct dynamique (DirectionalLight + ombres) et les reflets spéculaires
  *   (PMREM / getIBLRadiance) restent calculés en temps réel dans Three.js.
- * - Unité de sortie : irradiance linéaire E = (pi / N) * sum(L_i) — aucun facteur PI caché
- *   dans lightMapIntensity (= 1.0) en Three.js r188.
+ * - Unité de sortie : irradiance linéaire E = (pi / N) * sum(L_i).
+ *   lightMapIntensity recommandé dans Three.js r188 : 0.78 (aligné sur environmentIntensity = 0.85).
  *
  * Convention verticale UV (alignée sur Three.js DataTexture flipY = false) :
  * - xatlas place l'origine (0, 0) sur la ligne y = 0.
  * - L'écriture binaire RGBA16F stocke la ligne y = 0 en premier (img[y * W + x]).
- * - Three.js avec flipY = false échantillonne la ligne 0 du buffer à v = 0.
  */
 
 #include <algorithm>
@@ -26,6 +25,7 @@
 #include <limits>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <embree4/rtcore.h>
@@ -60,6 +60,16 @@ static inline Vec3 normalize(const Vec3& a) {
   float l = length(a);
   return l > 1e-8f ? a * (1.0f / l) : Vec3{0.0f, 1.0f, 0.0f};
 }
+static inline Vec3 lerp3(const Vec3& a, const Vec3& b, float t) {
+  t = std::clamp(t, 0.0f, 1.0f);
+  return a * (1.0f - t) + b * t;
+}
+static inline Vec3 clampRadiance(const Vec3& v, float maxVal) {
+  if (!isFiniteVec3(v)) return {0.0f, 0.0f, 0.0f};
+  float m = std::max({v.x, v.y, v.z});
+  if (m > maxVal && m > 1e-6f) return v * (maxVal / m);
+  return {std::max(0.0f, v.x), std::max(0.0f, v.y), std::max(0.0f, v.z)};
+}
 
 // Conversion IEEE 754 float32 -> binary16 (little-endian uint16_t)
 static uint16_t floatToHalf(float f) {
@@ -78,6 +88,12 @@ static uint16_t floatToHalf(float f) {
     return uint16_t(sign | 0x7bffu);
   }
   return uint16_t(sign | (uint32_t(exp) << 10) | (mant >> 13));
+}
+
+static uint32_t pixelSeed(uint32_t gi, uint32_t x, uint32_t y) {
+  uint32_t h = gi * 73856093u ^ x * 19349663u ^ y * 83492791u ^ 0x9e3779b9u;
+  h ^= h >> 16; h *= 0x85ebca6bu; h ^= h >> 13; h *= 0xc2b2ae35u; h ^= h >> 16;
+  return h;
 }
 
 static void embreeErrorCallback(void*, enum RTCError code, const char* str) {
@@ -138,6 +154,28 @@ struct BakeMesh {
   int lmW = 0, lmH = 0;
 };
 
+struct SunParams {
+  bool enabled = false;
+  Vec3 dir{0.58f, 0.42f, -0.69f};
+  Vec3 radiance{0.0f, 0.0f, 0.0f};
+};
+
+// Ciel physique saison sèche Grand Katanga : zénith bleu frais -> horizon doré + léger halo solaire
+static Vec3 evalSkyRadiance(const Vec3& dir, const Vec3& baseSky, const SunParams& sun) {
+  float h = std::clamp(dir.y, 0.0f, 1.0f);
+  float horizonMix = std::pow(1.0f - h, 2.2f);
+  Vec3 zenith = baseSky * Vec3{0.72f, 0.90f, 1.24f};
+  Vec3 horizon = Vec3{0.68f, 0.62f, 0.54f};
+  Vec3 col = lerp3(zenith, horizon, horizonMix * 0.72f);
+
+  if (sun.enabled) {
+    float mu = std::max(0.0f, dot(dir, sun.dir));
+    float mie = std::pow(mu, 10.0f) * 0.14f;
+    col += Vec3{1.0f, 0.80f, 0.56f} * mie;
+  }
+  return col;
+}
+
 static Vec3 cosineSampleHemisphere(const Vec3& n, float u1, float u2) {
   float r = std::sqrt(u1);
   float phi = 6.28318530718f * u2;
@@ -155,8 +193,8 @@ static bool intersectRay(RTCScene rtcScene, const Vec3& o, const Vec3& d,
   RTCRayHit rh{};
   rh.ray.org_x = o.x; rh.ray.org_y = o.y; rh.ray.org_z = o.z;
   rh.ray.dir_x = d.x; rh.ray.dir_y = d.y; rh.ray.dir_z = d.z;
-  rh.ray.tnear = 1e-3f;
-  rh.ray.tfar = 1e6f;
+  rh.ray.tnear = 2e-3f;
+  rh.ray.tfar = 1e5f;
   rh.ray.mask = 0xffffffff;
   rh.hit.geomID = RTC_INVALID_GEOMETRY_ID;
   rtcIntersect1(rtcScene, &rh);
@@ -169,13 +207,25 @@ static bool intersectRay(RTCScene rtcScene, const Vec3& o, const Vec3& d,
   return true;
 }
 
+static bool occludedRay(RTCScene rtcScene, const Vec3& o, const Vec3& d, float maxDist = 1e5f) {
+  RTCRay ray{};
+  ray.org_x = o.x; ray.org_y = o.y; ray.org_z = o.z;
+  ray.dir_x = d.x; ray.dir_y = d.y; ray.dir_z = d.z;
+  ray.tnear = 2e-3f;
+  ray.tfar = maxDist;
+  ray.mask = 0xffffffff;
+  rtcOccluded1(rtcScene, &ray);
+  return ray.tfar < 0.0f;
+}
+
 static Vec3 traceIndirect(RTCScene rtcScene, const std::vector<BakeMesh>& meshes,
                           const Vec3& p, const Vec3& n, const Vec3& skyColor,
-                          int bounces, std::mt19937& rng) {
+                          const SunParams& sun, int bounces, std::mt19937& rng) {
+  const float INV_PI = 0.31830988618f;
   std::uniform_real_distribution<float> dist(0.0f, 1.0f);
   Vec3 throughput{1, 1, 1};
   Vec3 radiance{0, 0, 0};
-  Vec3 curP = p + n * 1e-3f;
+  Vec3 curP = p + n * 2.5e-3f;
   Vec3 curN = n;
 
   for (int b = 0; b < bounces; ++b) {
@@ -183,7 +233,7 @@ static Vec3 traceIndirect(RTCScene rtcScene, const std::vector<BakeMesh>& meshes
     unsigned gID = 0, pID = 0;
     float u = 0, v = 0, tfar = 0;
     if (!intersectRay(rtcScene, curP, dir, gID, pID, u, v, tfar)) {
-      radiance += throughput * skyColor;
+      radiance += throughput * evalSkyRadiance(dir, skyColor, sun);
       break;
     }
     if (gID >= meshes.size()) break;
@@ -204,13 +254,23 @@ static Vec3 traceIndirect(RTCScene rtcScene, const std::vector<BakeMesh>& meshes
     };
     hn = normalize(hn);
     if (dot(hn, dir) > 0.0f) hn = hn * -1.0f;
-    curP = curP + dir * tfar + hn * 1e-3f;
+
+    curP = curP + dir * tfar + hn * 2.5e-3f;
     curN = hn;
     Vec3 diffAlbedo = hm.albedo * (1.0f - hm.metalness);
     throughput = throughput * diffAlbedo;
+
+    // Rebond solaire indirect réel (NEE) : uniquement sur les surfaces rebondies (jamais direct primaire)
+    if (sun.enabled) {
+      float ndl = dot(curN, sun.dir);
+      if (ndl > 0.0f && !occludedRay(rtcScene, curP, sun.dir)) {
+        radiance += throughput * sun.radiance * (ndl * INV_PI);
+      }
+    }
+
     if (std::max({throughput.x, throughput.y, throughput.z}) < 1e-3f) break;
   }
-  return radiance;
+  return clampRadiance(radiance, 6.0f);
 }
 
 static void dilate(std::vector<Vec3>& img, std::vector<uint8_t>& mask, int w, int h, int passes) {
@@ -283,6 +343,28 @@ int main(int argc, char** argv) {
     sceneJson["sky"]["colorLinear"][1].get<float>(),
     sceneJson["sky"]["colorLinear"][2].get<float>()
   };
+
+  SunParams sun;
+  if (sceneJson.contains("sun") && sceneJson["sun"].is_object()) {
+    const auto& js = sceneJson["sun"];
+    if (js.contains("direction") && js["direction"].size() == 3 &&
+        js.contains("colorLinear") && js["colorLinear"].size() == 3) {
+      sun.dir = normalize({
+        js["direction"][0].get<float>(),
+        js["direction"][1].get<float>(),
+        js["direction"][2].get<float>()
+      });
+      float inten = js.value("intensity", 0.0f);
+      // Pondération douce (0.65) pour un rebond chaud naturel sans surexposer sous les auvents
+      sun.radiance = {
+        js["colorLinear"][0].get<float>() * inten * 0.65f,
+        js["colorLinear"][1].get<float>() * inten * 0.65f,
+        js["colorLinear"][2].get<float>() * inten * 0.65f
+      };
+      sun.enabled = inten > 0.0f;
+    }
+  }
+
   int samples = std::max(1, sceneJson["bakeParams"].value("samples", 64));
   int bounces = std::max(1, sceneJson["bakeParams"].value("bounces", 3));
   int dilatePasses = std::max(0, sceneJson["bakeParams"].value("dilatePasses", 6));
@@ -487,16 +569,20 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  // 4. Bake irradiance indirecte + dilatation + débruitage OIDN + écriture vérifiée
-  json manifestMeshes = json::array();
-  std::mt19937 rng(42);
+  // 4. Rasterisation UV -> trace multi-threadée déterministe -> dilatation -> OIDN -> RGBA16F
+  const unsigned numThreads = std::max(1u, std::thread::hardware_concurrency());
   const float PI = 3.14159265359f;
+  json manifestMeshes = json::array();
   bool anyOidnApplied = false;
 
-  for (const auto& m : meshes) {
+  for (size_t gi = 0; gi < meshes.size(); ++gi) {
+    const auto& m = meshes[gi];
     int W = m.lmW, H = m.lmH;
-    std::vector<Vec3> img(size_t(W) * size_t(H), Vec3{0, 0, 0});
-    std::vector<uint8_t> mask(size_t(W) * size_t(H), 0);
+    size_t pixCount = size_t(W) * size_t(H);
+    std::vector<Vec3> img(pixCount, Vec3{0, 0, 0});
+    std::vector<uint8_t> mask(pixCount, 0);
+    std::vector<Vec3> worldPos(pixCount);
+    std::vector<Vec3> worldNor(pixCount);
 
     size_t triCount = m.outIdx.size() / 3;
     for (size_t t = 0; t < triCount; ++t) {
@@ -526,26 +612,44 @@ int main(int argc, char** argv) {
           if (s <= 1e-8f) continue;
           b0 /= s; b1 /= s; b2 /= s;
 
-          Vec3 wp{
+          size_t idx = size_t(y) * size_t(W) + size_t(x);
+          worldPos[idx] = {
             b0*m.outPos[i0*3+0] + b1*m.outPos[i1*3+0] + b2*m.outPos[i2*3+0],
             b0*m.outPos[i0*3+1] + b1*m.outPos[i1*3+1] + b2*m.outPos[i2*3+1],
             b0*m.outPos[i0*3+2] + b1*m.outPos[i1*3+2] + b2*m.outPos[i2*3+2]
           };
-          Vec3 wn = normalize({
+          worldNor[idx] = normalize({
             b0*m.outNor[i0*3+0] + b1*m.outNor[i1*3+0] + b2*m.outNor[i2*3+0],
             b0*m.outNor[i0*3+1] + b1*m.outNor[i1*3+1] + b2*m.outNor[i2*3+1],
             b0*m.outNor[i0*3+2] + b1*m.outNor[i1*3+2] + b2*m.outNor[i2*3+2]
           });
-
-          Vec3 acc{0, 0, 0};
-          for (int si = 0; si < samples; ++si) {
-            acc += traceIndirect(rtcScene, meshes, wp, wn, skyColor, bounces, rng);
-          }
-          // Irradiance linéaire exacte attendue par Three.js r188 (lightMapIntensity = 1.0)
-          img[size_t(y) * size_t(W) + size_t(x)] = acc * (PI / float(samples));
-          mask[size_t(y) * size_t(W) + size_t(x)] = 1;
+          mask[idx] = 1;
         }
       }
+    }
+
+    auto traceWorker = [&](unsigned tid) {
+      for (int y = int(tid); y < H; y += int(numThreads)) {
+        for (int x = 0; x < W; ++x) {
+          size_t idx = size_t(y) * size_t(W) + size_t(x);
+          if (!mask[idx]) continue;
+          std::mt19937 rng(pixelSeed(uint32_t(gi), uint32_t(x), uint32_t(y)));
+          Vec3 acc{0, 0, 0};
+          for (int si = 0; si < samples; ++si) {
+            acc += traceIndirect(rtcScene, meshes, worldPos[idx], worldNor[idx], skyColor, sun, bounces, rng);
+          }
+          img[idx] = acc * (PI / float(samples));
+        }
+      }
+    };
+
+    if (numThreads <= 1 || H < 8) {
+      traceWorker(0);
+    } else {
+      std::vector<std::thread> pool;
+      pool.reserve(numThreads);
+      for (unsigned tid = 0; tid < numThreads; ++tid) pool.emplace_back(traceWorker, tid);
+      for (auto& th : pool) th.join();
     }
 
     dilate(img, mask, W, H, dilatePasses);
@@ -553,8 +657,8 @@ int main(int argc, char** argv) {
     bool oidnApplied = false;
 #ifdef GEOSCOPE_USE_OIDN
     if (oidnAvailable) {
-      std::vector<float> buf(size_t(W) * size_t(H) * 3);
-      for (size_t i = 0; i < img.size(); ++i) {
+      std::vector<float> buf(pixCount * 3);
+      for (size_t i = 0; i < pixCount; ++i) {
         buf[i*3+0] = img[i].x;
         buf[i*3+1] = img[i].y;
         buf[i*3+2] = img[i].z;
@@ -582,7 +686,7 @@ int main(int argc, char** argv) {
             return 1;
           }
         } else {
-          for (size_t i = 0; i < img.size(); ++i) {
+          for (size_t i = 0; i < pixCount; ++i) {
             img[i] = {std::max(0.0f, buf[i*3+0]), std::max(0.0f, buf[i*3+1]), std::max(0.0f, buf[i*3+2])};
           }
           oidnApplied = true;
@@ -594,8 +698,8 @@ int main(int argc, char** argv) {
 
     // Écriture RGBA16F little-endian (ligne y = 0 en premier -> flipY = false dans Three.js)
     std::string lmFile = "mesh_" + m.id + ".bin";
-    std::vector<uint16_t> outHalf(size_t(W) * size_t(H) * 4);
-    for (size_t i = 0; i < img.size(); ++i) {
+    std::vector<uint16_t> outHalf(pixCount * 4);
+    for (size_t i = 0; i < pixCount; ++i) {
       outHalf[i*4+0] = floatToHalf(img[i].x);
       outHalf[i*4+1] = floatToHalf(img[i].y);
       outHalf[i*4+2] = floatToHalf(img[i].z);
@@ -644,23 +748,23 @@ int main(int argc, char** argv) {
 
   json dependencies = {
     {"embree", "4.3.3"},
-    {"xatlas", "72255a7"}
+    {"xatlas", "f700c77"}
   };
   if (anyOidnApplied) {
     dependencies["oidn"] = oidnVersionStr;
   }
 
   json manifest = {
-    {"bakerVersion", "0.2.0-witness"},
+    {"bakerVersion", "0.3.0-afterlight"},
     {"sceneHash", sceneHash},
     {"lightingSplit", {
-      {"baked", "indirect_diffuse_irradiance_only"},
+      {"baked", "indirect_diffuse_irradiance_only_with_sun_bounce_nee"},
       {"realtimeDirect", "DirectionalLight_sun_with_shadows"},
       {"realtimeSpecular", "PMREM_getIBLRadiance"}
     }},
     {"colorConvention", "irradiance_linear_no_pi_factor_r188"},
     {"uvConvention", "origin_top_left_row0_first_flipY_false"},
-    {"lightMapIntensity", 1.0},
+    {"lightMapIntensity", 0.78},
     {"lightMapChannel", 1},
     {"uvAttribute", "uv1"},
     {"oidnStatus", oidnStatus},
@@ -676,6 +780,6 @@ int main(int argc, char** argv) {
   if (!writeTextFile(outDir / "manifest.json", manifest.dump(2), noOverwrite)) {
     return 1;
   }
-  std::cout << "Terminé : " << (outDir / "manifest.json") << "\n";
+  std::cout << "Terminé (" << numThreads << " threads) : " << (outDir / "manifest.json") << "\n";
   return 0;
 }
