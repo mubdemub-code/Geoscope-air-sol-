@@ -1,0 +1,62 @@
+name: GeoScope Lightmap Bake (Witness)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bake:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer outils de compilation Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential curl tar libtbb-dev
+
+      - name: Télécharger dépendances épinglées (Embree 4.3.3, OIDN 2.3.1, xatlas, nlohmann/json 3.11.3)
+        run: |
+          mkdir -p _deps
+          cd _deps
+          curl -sSL -o embree.tar.gz https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x86_64.linux.tar.gz
+          mkdir -p embree && tar -xzf embree.tar.gz -C embree --strip-components=1
+
+          curl -sSL -o oidn.tar.gz https://github.com/RenderKit/oidn/releases/download/v2.3.1/oidn-2.3.1.x86_64.linux.tar.gz
+          mkdir -p oidn && tar -xzf oidn.tar.gz -C oidn --strip-components=1
+
+          git clone https://github.com/jpcy/xatlas.git
+          git -C xatlas checkout 72255a7
+
+          mkdir -p json/include/nlohmann
+          curl -sSL -o json/include/nlohmann/json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
+
+      - name: Vérifier l'entrée scene.json
+        run: |
+          test -f bake/input/witness/scene.json || { echo "ERREUR: bake/input/witness/scene.json manquant."; exit 1; }
+
+      - name: Compiler geoscope_baker (OIDN 2.3.1 exigé)
+        run: |
+          cmake -S bake -B bake/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGEOSCOPE_REQUIRE_OIDN=ON \
+            -DXATLAS_DIR=$PWD/_deps/xatlas \
+            -DJSON_INCLUDE_DIR=$PWD/_deps/json/include \
+            -Dembree_DIR=$PWD/_deps/embree/lib/cmake/embree-4.3.3 \
+            -DOpenImageDenoise_DIR=$PWD/_deps/oidn/lib/cmake/OpenImageDenoise-2.3.1
+          cmake --build bake/build
+
+      - name: Exécuter le bake témoin dans un répertoire vierge (anti-écrasement)
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/_deps/embree/lib:${{ github.workspace }}/_deps/oidn/lib
+        run: |
+          OUT_DIR="${{ runner.temp }}/geoscope_baked_witness"
+          rm -rf "$OUT_DIR"
+          ./bake/build/geoscope_baker bake/input/witness/scene.json "$OUT_DIR" --require-oidn --no-overwrite
+          mkdir -p assets/baked/witness
+          cp -r "$OUT_DIR"/* assets/baked/witness/
+
+      - name: Publier l'artifact de lightmaps
+        uses: actions/upload-artifact@v4
+        with:
+          name: geoscope-baked-witness
+          path: assets/baked/witness/
