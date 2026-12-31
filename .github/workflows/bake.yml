@@ -25,7 +25,7 @@ jobs:
           mkdir -p oidn && tar -xzf oidn.tar.gz -C oidn --strip-components=1
 
           git clone https://github.com/jpcy/xatlas.git
-          git -C xatlas checkout 72255a7
+          git -C xatlas checkout f700c77
 
           mkdir -p json/include/nlohmann
           curl -sSL -o json/include/nlohmann/json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
