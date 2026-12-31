@@ -1,0 +1,67 @@
+name: GeoScope Lightmap Bake (Site)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bake:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Installer outils de compilation Linux
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build build-essential curl tar libtbb-dev
+
+      - name: Télécharger dépendances épinglées (Embree 4.3.3, OIDN 2.3.1, xatlas f700c77, nlohmann/json 3.11.3)
+        run: |
+          mkdir -p _deps
+          cd _deps
+          curl -sSL -o embree.tar.gz https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x86_64.linux.tar.gz
+          mkdir -p embree && tar -xzf embree.tar.gz -C embree --strip-components=1
+
+          curl -sSL -o oidn.tar.gz https://github.com/RenderKit/oidn/releases/download/v2.3.1/oidn-2.3.1.x86_64.linux.tar.gz
+          mkdir -p oidn && tar -xzf oidn.tar.gz -C oidn --strip-components=1
+
+          git clone https://github.com/jpcy/xatlas.git
+          git -C xatlas checkout f700c77
+
+          mkdir -p json/include/nlohmann
+          curl -sSL -o json/include/nlohmann/json.hpp https://github.com/nlohmann/json/releases/download/v3.11.3/json.hpp
+
+      - name: Vérifier l'entrée site scene.json
+        run: |
+          test -f bake/input/site/scene.json || { echo "ERREUR: bake/input/site/scene.json manquant."; exit 1; }
+
+      - name: Compiler geoscope_baker (OIDN 2.3.1 exigé)
+        run: |
+          EMBREE_CMAKE_DIR=$(dirname "$(find _deps/embree -name 'embree-config.cmake' | head -n 1)")
+          OIDN_CMAKE_DIR=$(dirname "$(find _deps/oidn -name 'OpenImageDenoiseConfig.cmake' | head -n 1)")
+          echo "EMBREE_CMAKE_DIR=$EMBREE_CMAKE_DIR"
+          echo "OIDN_CMAKE_DIR=$OIDN_CMAKE_DIR"
+          cmake -S bake -B bake/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGEOSCOPE_REQUIRE_OIDN=ON \
+            -DXATLAS_DIR=$PWD/_deps/xatlas \
+            -DJSON_INCLUDE_DIR=$PWD/_deps/json/include \
+            -Dembree_DIR="$PWD/$EMBREE_CMAKE_DIR" \
+            -DOpenImageDenoise_DIR="$PWD/$OIDN_CMAKE_DIR"
+          cmake --build bake/build
+
+      - name: Exécuter le bake du site dans un répertoire vierge (anti-écrasement)
+        run: |
+          EMBREE_LIB_DIR=$(dirname "$(find _deps/embree -name 'libembree4.so*' | head -n 1)")
+          OIDN_LIB_DIR=$(dirname "$(find _deps/oidn -name 'libOpenImageDenoise.so*' | head -n 1)")
+          export LD_LIBRARY_PATH="$PWD/$EMBREE_LIB_DIR:$PWD/$OIDN_LIB_DIR"
+          OUT_DIR="${{ runner.temp }}/geoscope_baked_site"
+          rm -rf "$OUT_DIR"
+          ./bake/build/geoscope_baker bake/input/site/scene.json "$OUT_DIR" --require-oidn --no-overwrite
+          mkdir -p assets/baked/site
+          cp -r "$OUT_DIR"/* assets/baked/site/
+
+      - name: Publier l'artifact de lightmaps du site
+        uses: actions/upload-artifact@v4
+        with:
+          name: geoscope-baked-site
+          path: assets/baked/site/
