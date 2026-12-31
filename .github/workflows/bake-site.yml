@@ -19,7 +19,7 @@ jobs:
           mkdir -p _deps
           cd _deps
           curl -sSL -o embree.tar.gz https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x86_64.linux.tar.gz
-          mkdir -p embree && tar -xzf embree.tar.gz -C embree --strip-components=1
+          mkdir -p embree && tar -xzf embree.tar.gz -C embree
 
           curl -sSL -o oidn.tar.gz https://github.com/RenderKit/oidn/releases/download/v2.3.1/oidn-2.3.1.x86_64.linux.tar.gz
           mkdir -p oidn && tar -xzf oidn.tar.gz -C oidn --strip-components=1
