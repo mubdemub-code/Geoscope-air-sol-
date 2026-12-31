@@ -19,10 +19,10 @@ jobs:
           mkdir -p _deps
           cd _deps
           curl -sSL -o embree.tar.gz https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x86_64.linux.tar.gz
-          mkdir -p embree && tar -xzf embree.tar.gz -C embree --strip-components=1
+          mkdir -p embree && tar -xzf embree.tar.gz -C embree
 
           curl -sSL -o oidn.tar.gz https://github.com/RenderKit/oidn/releases/download/v2.3.1/oidn-2.3.1.x86_64.linux.tar.gz
-          mkdir -p oidn && tar -xzf oidn.tar.gz -C oidn --strip-components=1
+          mkdir -p oidn && tar -xzf oidn.tar.gz -C oidn
 
           git clone https://github.com/jpcy/xatlas.git
           git -C xatlas checkout f700c77
@@ -36,19 +36,27 @@ jobs:
 
       - name: Compiler geoscope_baker (OIDN 2.3.1 exigé)
         run: |
+          EMBREE_CFG=$(find "$PWD/_deps/embree" -name "embree-config.cmake" -o -name "embreeConfig.cmake" | head -n 1)
+          OIDN_CFG=$(find "$PWD/_deps/oidn" -name "OpenImageDenoise-config.cmake" -o -name "OpenImageDenoiseConfig.cmake" | head -n 1)
+          echo "EMBREE_CFG=$EMBREE_CFG"
+          echo "OIDN_CFG=$OIDN_CFG"
+          test -n "$EMBREE_CFG" || { echo "ERREUR: embree-config.cmake introuvable"; find "$PWD/_deps/embree" -maxdepth 4; exit 1; }
+          test -n "$OIDN_CFG" || { echo "ERREUR: OpenImageDenoiseConfig.cmake introuvable"; find "$PWD/_deps/oidn" -maxdepth 4; exit 1; }
+
           cmake -S bake -B bake/build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DGEOSCOPE_REQUIRE_OIDN=ON \
-            -DXATLAS_DIR=$PWD/_deps/xatlas \
-            -DJSON_INCLUDE_DIR=$PWD/_deps/json/include \
-            -Dembree_DIR=$PWD/_deps/embree/lib/cmake/embree-4.3.3 \
-            -DOpenImageDenoise_DIR=$PWD/_deps/oidn/lib/cmake/OpenImageDenoise-2.3.1
+            -DXATLAS_DIR="$PWD/_deps/xatlas" \
+            -DJSON_INCLUDE_DIR="$PWD/_deps/json/include" \
+            -Dembree_DIR="$(dirname "$EMBREE_CFG")" \
+            -DOpenImageDenoise_DIR="$(dirname "$OIDN_CFG")"
           cmake --build bake/build
 
       - name: Exécuter le bake témoin dans un répertoire vierge (anti-écrasement)
-        env:
-          LD_LIBRARY_PATH: ${{ github.workspace }}/_deps/embree/lib:${{ github.workspace }}/_deps/oidn/lib
         run: |
+          EMBREE_LIB=$(dirname "$(find "$PWD/_deps/embree" -name "libembree4.so*" | head -n 1)")
+          OIDN_LIB=$(dirname "$(find "$PWD/_deps/oidn" -name "libOpenImageDenoise.so*" | head -n 1)")
+          export LD_LIBRARY_PATH="$EMBREE_LIB:$OIDN_LIB:${LD_LIBRARY_PATH:-}"
           OUT_DIR="${{ runner.temp }}/geoscope_baked_witness"
           rm -rf "$OUT_DIR"
           ./bake/build/geoscope_baker bake/input/witness/scene.json "$OUT_DIR" --require-oidn --no-overwrite
